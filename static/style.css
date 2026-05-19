@@ -99,6 +99,27 @@ a:hover { text-decoration: underline; }
   color: var(--primary);
 }
 
+/* === Product Intro === */
+.product-intro {
+  text-align: center;
+  padding: 28px var(--pad) 10px;
+}
+
+.product-intro h2 {
+  font-size: 22px;
+  font-weight: 700;
+  color: var(--title);
+  margin-bottom: 8px;
+}
+
+.product-intro p {
+  font-size: 15px;
+  color: var(--muted);
+  max-width: 600px;
+  margin: 0 auto;
+  line-height: 1.7;
+}
+
 /* === Main === */
 .main {
   max-width: 1200px;
