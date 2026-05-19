@@ -241,16 +241,53 @@ function saveApiKey() {
     });
 }
 
+// === Text Validation & Cleaning ===
+function cleanText(text) {
+  return text
+    .replace(/[​-‍﻿‪-‮⁠-⁤­͏᠎⠀￼]/g, "")
+    .replace(/\r\n/g, "\n")
+    .replace(/\n{4,}/g, "\n\n\n")
+    .replace(/[ \t]{3,}/g, "  ")
+    .trim();
+}
+
+function calcMeaningfulRatio(text) {
+  var cjk = text.match(/[一-鿿]/g) || [];
+  var words = text.match(/[a-zA-Z]+/g) || [];
+  var digits = text.match(/\d+/g) || [];
+  var meaningful = cjk.length + words.length + digits.length;
+  var total = text.replace(/\s/g, "").length || 1;
+  return meaningful / Math.max(total / 2, 1);
+}
+
+function isValidText(text) {
+  if (!text) return { ok: false, msg: "请填写完整内容后再提交" };
+  var cleaned = cleanText(text);
+  if (!cleaned) return { ok: false, msg: "内容无效，请填写正规文字信息" };
+  var ratio = calcMeaningfulRatio(cleaned);
+  if (ratio < 0.15 && cleaned.length > 50) return { ok: false, msg: "内容无效，请填写正规文字信息" };
+  var letters = (cleaned.match(/[a-zA-Z一-鿿]/g) || []).length;
+  if (letters < 5 && cleaned.length > 30) return { ok: false, msg: "内容无效，请填写正规文字信息" };
+  return { ok: true, text: cleaned };
+}
+
 // === Match ===
 function startMatch() {
-  const jdText = document.getElementById("jd-text").value.trim();
-  const resumeText = document.getElementById("resume-text").value.trim();
+  var jdRaw = document.getElementById("jd-text").value;
+  var resumeRaw = document.getElementById("resume-text").value;
 
-  // Client-side validation
-  if (!jdText) return showError("请粘贴完整岗位JD内容");
+  // Validate & clean
+  var jdCheck = isValidText(jdRaw);
+  if (!jdCheck.ok) return showError("岗位JD：" + jdCheck.msg);
+  var resumeCheck = isValidText(resumeRaw);
+  if (!resumeCheck.ok) return showError("简历：" + resumeCheck.msg);
+
+  var jdText = jdCheck.text;
+  var resumeText = resumeCheck.text;
+
+  // Length validation
   if (jdText.length < 200) return showError("JD内容过短，请补充完整岗位职责与要求");
   if (jdText.length > 3000) return showError("JD内容过长，请精简至3000字以内");
-  if (!resumeText) return showError("请粘贴完整简历内容");
   if (resumeText.length < 200) return showError("简历内容过短，请补充完整经历信息");
   if (resumeText.length > 5000) return showError("简历内容过长，请精简至5000字以内");
 
@@ -290,6 +327,7 @@ function startMatch() {
       .then((r) => r.json())
       .then((data) => {
         if (data.queued) {
+          clearInterval(phaseInterval);
           loadingText.textContent = data.message;
           setTimeout(_doRequest, 3000);
           return;
@@ -314,9 +352,10 @@ function startMatch() {
         document.getElementById("results").scrollIntoView({ behavior: "smooth" });
       })
       .catch((err) => {
-        // Network error on queue poll — keep waiting
-        loadingText.textContent = "网络波动，正在重试连接...";
-        setTimeout(_doRequest, 5000);
+        clearInterval(phaseInterval);
+        loading.style.display = "none";
+        document.getElementById("match-btn").disabled = false;
+        showError("网络异常，请检查网络后重新尝试");
       });
   }
 

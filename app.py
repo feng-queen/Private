@@ -81,7 +81,34 @@ def get_client():
     api_key = get_config("api_key")
     if not api_key:
         return None
-    return OpenAI(api_key=api_key, base_url=DEEPSEEK_BASE_URL)
+    return OpenAI(api_key=api_key, base_url=DEEPSEEK_BASE_URL, timeout=90.0)
+
+
+def _clean_text(text):
+    """Remove invisible/format characters and normalize whitespace."""
+    import unicodedata
+    # Filter out format chars (zero-width, BOM, bidi marks etc.) but keep newlines/tabs
+    cleaned = "".join(
+        ch for ch in text
+        if unicodedata.category(ch) not in ("Cf", "Cc", "Co", "Cs")
+        or ch in ("\n", "\t", "\r")
+    )
+    cleaned = re.sub(r"\n{4,}", "\n\n\n", cleaned)
+    cleaned = re.sub(r"[ \t]{3,}", "  ", cleaned)
+    return cleaned.strip()
+
+
+def _has_meaningful_content(text):
+    """Check if text has meaningful content (not just garbage/symbols)."""
+    cjk = len(re.findall(r"[一-鿿]", text))
+    words = len(re.findall(r"[a-zA-Z]+", text))
+    meaningful = cjk + words * 2
+    total = len(text.strip())
+    if total > 100 and meaningful < total * 0.1:
+        return False
+    if total > 50 and meaningful < 5:
+        return False
+    return True
 
 
 def check_sensitive(text):
@@ -190,20 +217,20 @@ def do_match():
         if not data:
             return jsonify({"error": "请求数据为空"}), 400
 
-        jd_text = (data.get("jd_text") or "").strip()
-        resume_text = (data.get("resume_text") or "").strip()
+        jd_text = _clean_text((data.get("jd_text") or ""))
+        resume_text = _clean_text((data.get("resume_text") or ""))
         mode = data.get("mode", "job_seeker")
 
         # --- validation ---
         if not jd_text:
-            return jsonify({"error": "请粘贴完整岗位JD内容"}), 400
+            return jsonify({"error": "请填写完整岗位内容后再提交"}), 400
         if len(jd_text) < 200:
             return jsonify({"error": "JD内容过短，请补充完整岗位职责与要求"}), 400
         if len(jd_text) > 3000:
             return jsonify({"error": "JD内容过长，请精简至3000字以内"}), 400
 
         if not resume_text:
-            return jsonify({"error": "请粘贴完整简历内容"}), 400
+            return jsonify({"error": "请填写完整简历内容后再提交"}), 400
         if len(resume_text) < 200:
             return jsonify({"error": "简历内容过短，请补充完整经历信息"}), 400
         if len(resume_text) > 5000:
@@ -212,9 +239,14 @@ def do_match():
         if check_sensitive(jd_text) or check_sensitive(resume_text):
             return jsonify({"error": "内容包含违规信息，请重新输入"}), 400
 
+        if not _has_meaningful_content(jd_text):
+            return jsonify({"error": "JD内容无效，请填写正规文字信息"}), 400
+        if not _has_meaningful_content(resume_text):
+            return jsonify({"error": "简历内容无效，请填写正规文字信息"}), 400
+
         # --- Queue check ---
         if not _acquire_slot():
-            return jsonify({"queued": True, "message": "当前排队中，请稍候，正在依次处理请求～"})
+            return jsonify({"queued": True, "message": "当前使用人数较多，已为您排队等候，请耐心等待～"})
 
         try:
             # --- Check cache ---
@@ -227,7 +259,7 @@ def do_match():
             raw = call_deepseek(
                 "你是一位资深招聘评估专家。严格按JSON格式输出，不要输出任何其他内容。",
                 _build_unified_prompt(jd_text, resume_text, mode),
-                max_tokens=4096,
+                max_tokens=2048,
                 temperature=0,
                 seed=42,
             )
@@ -285,9 +317,9 @@ def do_match():
         msg = str(e)
         if "API Key" in msg:
             return jsonify({"error": "请先配置 DeepSeek API Key"}), 401
-        return jsonify({"error": f"AI服务调用失败：{msg}"}), 500
+        return jsonify({"error": "AI 服务临时繁忙，稍候重试即可"}), 500
     except Exception as e:
-        return jsonify({"error": f"网络波动，请稍后重试：{str(e)}"}), 500
+        return jsonify({"error": "网络异常，请检查网络后重新尝试"}), 500
 
 
 @app.route("/api/history", methods=["GET"])
@@ -415,101 +447,31 @@ def _parse_txt(raw_bytes):
 
 def _build_unified_prompt(jd_text, resume_text, mode):
     if mode == "hr":
-        sug = "HR模式不需要生成建议，suggestions所有字段填空字符串"
+        sug = "HR模式不生成建议，suggestions所有字段填空字符串"
     else:
-        sug = "仅对得分<70的维度给出1条具体可执行建议。维度>=70则对应字段填[无需优化]。所有维度>=70则在skills字段填[各维度匹配良好，无需大幅优化]"
+        sug = "仅得分<70维度给1条建议，>=70填[无需优化]；全>=70则skills填[各维度匹配良好]"
 
-    return f"""请一次性完成以下全部任务，严格按JSON格式输出。
+    return f"""一次完成以下任务，严格输出JSON。
 
-【任务1：解析JD】
-从JD中提取：
-- job_title: 岗位名称
-- skill_requirements: 核心技能要求列表，3-8项
-- experience_requirements: 工作经验要求，一句话概括
-- education_requirements: 学历及专业要求，一句话概括
-- project_requirements: 项目经验要求，一句话概括，无明确要求填[不限]
+【解析JD】提取：job_title, skill_requirements(3-8项), experience_requirements(一句), education_requirements(一句), project_requirements(一句，无则[不限])
 
-【任务2：解析简历】
-从简历中提取：
-- skills: 技能列表，3-8项
-- experience: 工作/实习经验概括，一句话总结
-- education: 教育背景（学校+专业+学历）
-- projects: 项目经历列表，1-3项（每项含项目名+简短描述），无则填空数组
+【解析简历】提取：skills(3-8项), experience(一句), education(学校+专业+学历), projects(1-3项含项目名+描述，无则[])
 
-【任务3：四维匹配评估】
-基于任务1和任务2，严格按以下客观标准打分（0-100整数）：
+【四维打分】0-100整数，按覆盖率：90-100高度/75-89良好/60-74基本/40-59一般/<40低
+- skill_match：技能覆盖JD要求比例
+- experience_match：经验年限和行业对口程度
+- education_match：学历专业符合程度
+- project_match：项目相关度和落地规模
 
-skill_match（技能匹配）：
-- 90-100：核心技能高度重合，候选人掌握的技能覆盖JD要求的80%以上
-- 75-89：核心技能大部分重合，覆盖JD要求的60%-80%
-- 60-74：部分技能重合，覆盖JD要求的40%-60%
-- 40-59：少量技能重合，覆盖JD要求的20%-40%
-- <40：技能基本不匹配，覆盖不足20%
+【输出】highlights(2-3条亮点，无则[匹配度一般])，summary(>=85高度匹配强烈推荐/75-84匹配良好推荐/60-74基本匹配可考虑/40-59匹配度一般/<40匹配度较低不推荐)，suggestions({sug})
 
-experience_match（经验匹配）：
-- 90-100：候选人经验完全对口，年限和行业均符合JD要求
-- 75-89：经验较为对口，年限略少但行业匹配
-- 60-74：经验部分相关，行业或年限有一项偏差较大
-- 40-59：经验相关性低，需转行或从零培养
-- <40：经验完全不相关
+JSON格式：
+{{{{"jd_parsed":{{{{"job_title":"","skill_requirements":[],"experience_requirements":"","education_requirements":"","project_requirements":""}}}},"resume_parsed":{{{{"skills":[],"experience":"","education":"","projects":[]}}}},"match_result":{{{{"matching_matrix":{{{{"skill_match":0,"experience_match":0,"education_match":0,"project_match":0}}}},"highlights":[],"summary":"","suggestions":{{{{"skills":"","experience":"","projects":""}}}}}}}}}}}}
 
-education_match（学历匹配）：
-- 90-100：学历和专业均完全符合JD要求
-- 75-89：学历符合但专业略偏，或专业对口但学历差一档
-- 60-74：学历或专业有一项明显不达标
-- 40-59：学历和专业均不达标但有一定相关性
-- <40：学历和专业完全不相关
-
-project_match（项目匹配）：
-- 90-100：有高度相关的落地项目，规模和内容均符合JD要求
-- 75-89：有相关项目经验但规模或深度略不足
-- 60-74：项目经验部分相关，或仅有课程/竞赛类项目
-- 40-59：项目经验弱相关，缺乏实际落地经验
-- <40：无相关项目经验
-
-评分参考：90-100高度匹配，75-89良好，60-74基本，40-59一般，<40低
-
-【任务4：亮点、总结、建议】
-- highlights: 2-3条最突出匹配点，简洁具体。匹配度都不高则单条[匹配度一般，无明显亮点]
-- summary: >=85填[高度匹配，强烈推荐]，75-84填[匹配良好，推荐]，60-74填[基本匹配，可考虑]，40-59填[匹配度一般，需优化]，<40填[匹配度较低，不推荐]
-- suggestions: {sug}
-
-【最终输出格式】严格按以下JSON结构：
-{{{{
-  "jd_parsed": {{{{
-    "job_title": "",
-    "skill_requirements": [],
-    "experience_requirements": "",
-    "education_requirements": "",
-    "project_requirements": ""
-  }}}},
-  "resume_parsed": {{{{
-    "skills": [],
-    "experience": "",
-    "education": "",
-    "projects": []
-  }}}},
-  "match_result": {{{{
-    "matching_matrix": {{{{
-      "skill_match": 0,
-      "experience_match": 0,
-      "education_match": 0,
-      "project_match": 0
-    }}}},
-    "highlights": [],
-    "summary": "",
-    "suggestions": {{{{
-      "skills": "",
-      "experience": "",
-      "projects": ""
-    }}}}
-  }}}}
-}}}}
-
-【JD内容】
+JD：
 {jd_text}
 
-【简历内容】
+简历：
 {resume_text}"""
 
 def _safe_json_parse(raw):
@@ -538,8 +500,9 @@ def _safe_json_parse(raw):
 
 # ==== MAIN ====
 
+init_db()
+
 if __name__ == "__main__":
-    init_db()
     host = os.environ.get("FLASK_HOST", "127.0.0.1")
     port = int(os.environ.get("FLASK_PORT", 5000))
     print("AI岗位匹配器启动中...")
