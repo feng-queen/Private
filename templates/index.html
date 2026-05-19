@@ -1,0 +1,187 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>AI岗位匹配器</title>
+  <link rel="stylesheet" href="/static/style.css">
+  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.7/dist/chart.umd.min.js"></script>
+</head>
+<body>
+
+<!-- === HEADER === -->
+<header class="header">
+  <div class="header-inner">
+    <h1 class="logo">
+      <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+        <path d="M12 2L2 7l10 5 10-5-10-5z"/><path d="M2 17l10 5 10-5"/><path d="M2 12l10 5 10-5"/>
+      </svg>
+      AI岗位匹配器
+    </h1>
+    <div class="mode-switch">
+      <button class="mode-btn active" data-mode="job_seeker">求职者模式</button>
+      <button class="mode-btn" data-mode="hr">HR模式</button>
+    </div>
+  </div>
+</header>
+
+<!-- === MAIN CONTENT === -->
+<main class="main">
+
+  <!-- API Key 配置提示 -->
+  <div id="api-key-banner" class="card card-alert" style="display:none">
+    <div class="alert-content">
+      <span class="alert-icon">&#9888;</span>
+      <span>请先配置 DeepSeek API Key 才能使用匹配功能</span>
+    </div>
+    <button class="btn btn-sm" onclick="showApiKeyModal()">立即配置</button>
+  </div>
+
+  <!-- 双栏输入区 -->
+  <div class="input-grid">
+    <!-- 左侧 JD -->
+    <div class="card input-card">
+      <h2 class="card-title">
+        <span class="card-icon">&#128203;</span> 岗位JD
+        <span class="card-badge">步骤1</span>
+      </h2>
+      <textarea id="jd-text" class="input-area" placeholder="在此粘贴岗位描述（JD），200-3000字&#10;&#10;或点击下方按钮上传 .txt / .pdf 文件" rows="14"></textarea>
+      <div class="input-footer">
+        <label class="file-btn" for="jd-file">
+          <input type="file" id="jd-file" onchange="handleFileUpload(this, 'jd-text')">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
+          上传文件
+        </label>
+        <span class="char-count" id="jd-count">0 / 3000</span>
+        <button class="btn btn-text btn-sm" onclick="clearInput('jd')">清空</button>
+      </div>
+    </div>
+
+    <!-- 右侧 简历 -->
+    <div class="card input-card">
+      <h2 class="card-title">
+        <span class="card-icon">&#128214;</span> 候选人简历
+        <span class="card-badge">步骤2</span>
+      </h2>
+      <textarea id="resume-text" class="input-area" placeholder="在此粘贴简历内容，200-5000字&#10;&#10;或点击下方按钮上传 .txt / .pdf 文件" rows="14"></textarea>
+      <div class="input-footer">
+        <label class="file-btn" for="resume-file">
+          <input type="file" id="resume-file" onchange="handleFileUpload(this, 'resume-text')">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
+          上传文件
+        </label>
+        <span class="char-count" id="resume-count">0 / 5000</span>
+        <button class="btn btn-text btn-sm" onclick="clearInput('resume')">清空</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 匹配按钮 -->
+  <div class="match-bar">
+    <button id="match-btn" class="btn btn-primary btn-lg" onclick="startMatch()">
+      <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+      开始匹配
+    </button>
+  </div>
+
+  <!-- 加载动画 -->
+  <div id="loading" class="card loading-card" style="display:none">
+    <div class="spinner"></div>
+    <p class="loading-text" id="loading-text">正在解析JD...</p>
+  </div>
+
+  <!-- 错误提示 -->
+  <div id="error-msg" class="card card-error" style="display:none"></div>
+
+  <!-- === 结果区 === -->
+  <div id="results" style="display:none">
+
+    <!-- 解析摘要 -->
+    <div class="card summary-card">
+      <h3 class="section-title">解析结果</h3>
+      <div class="summary-grid">
+        <div class="summary-item"><strong>岗位：</strong><span id="r-job-title">-</span></div>
+        <div class="summary-item"><strong>技能标签：</strong><span id="r-skills-tags">-</span></div>
+      </div>
+    </div>
+
+    <!-- 分数卡片 -->
+    <div class="score-cards">
+      <div class="score-card"><div class="score-label">技能匹配</div><div class="score-value" id="sc-skill">-</div><div class="score-bar"><div class="score-fill" id="sf-skill"></div></div></div>
+      <div class="score-card"><div class="score-label">经验匹配</div><div class="score-value" id="sc-exp">-</div><div class="score-bar"><div class="score-fill" id="sf-exp"></div></div></div>
+      <div class="score-card"><div class="score-label">教育匹配</div><div class="score-value" id="sc-edu">-</div><div class="score-bar"><div class="score-fill" id="sf-edu"></div></div></div>
+      <div class="score-card"><div class="score-label">项目匹配</div><div class="score-value" id="sc-proj">-</div><div class="score-bar"><div class="score-fill" id="sf-proj"></div></div></div>
+      <div class="score-card score-card-total"><div class="score-label">综合总分</div><div class="score-value score-value-lg" id="sc-total">-</div></div>
+    </div>
+
+    <!-- 图表 -->
+    <div class="charts-grid">
+      <div class="card chart-card">
+        <h3 class="section-title">四维匹配条形图</h3>
+        <canvas id="bar-chart"></canvas>
+      </div>
+      <div class="card chart-card">
+        <h3 class="section-title">综合匹配雷达图</h3>
+        <canvas id="radar-chart"></canvas>
+      </div>
+    </div>
+
+    <!-- 匹配结论 -->
+    <div class="card conclusion-card" id="conclusion-card">
+      <h3 class="section-title">匹配结论</h3>
+      <div id="conclusion-summary" class="conclusion-text"></div>
+      <ul id="conclusion-highlights" class="highlight-list"></ul>
+    </div>
+
+    <!-- 优化建议（仅求职者模式） -->
+    <div class="card suggestion-card" id="suggestion-card">
+      <h3 class="section-title">优化建议</h3>
+      <div id="suggestion-content"></div>
+    </div>
+
+    <!-- 操作按钮 -->
+    <div class="action-bar">
+      <button class="btn btn-outline" onclick="clearMatch()">新的一次匹配</button>
+      <button class="btn btn-outline" onclick="saveToHistory()">保存到历史</button>
+    </div>
+  </div>
+
+  <!-- === 历史记录 === -->
+  <div class="card history-card">
+    <div class="history-header" onclick="toggleHistory()">
+      <h2 class="card-title" style="margin:0">
+        <span class="card-icon">&#128337;</span> 历史记录
+      </h2>
+      <div class="history-header-right">
+        <button class="btn btn-text btn-sm" onclick="event.stopPropagation();clearHistory()">清空记录</button>
+        <span class="history-toggle" id="history-toggle">&#9660;</span>
+      </div>
+    </div>
+    <div id="history-body">
+      <p id="history-empty" class="history-empty">暂无匹配记录</p>
+      <ul id="history-list" class="history-list" style="display:none"></ul>
+    </div>
+  </div>
+
+</main>
+
+<!-- === API Key 弹窗 === -->
+<div id="api-modal" class="modal-overlay" style="display:none">
+  <div class="modal">
+    <h2 class="modal-title">配置 DeepSeek API Key</h2>
+    <p class="modal-desc">
+      请前往 <a href="https://platform.deepseek.com" target="_blank">platform.deepseek.com</a> 注册并获取 API Key。<br>
+      新用户通常有免费额度。Key 仅存储在您的本地电脑。
+    </p>
+    <input id="api-key-input" class="input-field" type="password" placeholder="粘贴 API Key（sk-...）">
+    <p id="api-key-msg" class="modal-msg" style="display:none"></p>
+    <div class="modal-actions">
+      <button class="btn btn-primary" onclick="saveApiKey()">保存</button>
+      <button class="btn btn-text" onclick="closeApiKeyModal()">取消</button>
+    </div>
+  </div>
+</div>
+
+<script src="/static/script.js"></script>
+</body>
+</html>

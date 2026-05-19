@@ -1,0 +1,10 @@
+__pycache__
+*.pyc
+data/
+.claude/
+开发日志/
+docs/
+示例_*
+start.bat
+test_*.py
+.git
