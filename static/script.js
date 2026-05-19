@@ -277,42 +277,50 @@ function startMatch() {
     loadingText.textContent = phases[phaseIdx];
   }, 2000);
 
-  fetch("/api/match", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      jd_text: jdText,
-      resume_text: resumeText,
-      mode: currentMode,
-    }),
-  })
-    .then((r) => r.json())
-    .then((data) => {
-      clearInterval(phaseInterval);
-      loading.style.display = "none";
-      document.getElementById("match-btn").disabled = false;
-
-      if (data.error) {
-        if (data.error.includes("API Key")) {
-          showError("请先配置 DeepSeek API Key");
-          showApiKeyModal();
-        } else {
-          showError(data.error);
-        }
-        return;
-      }
-
-      lastMatchResult = data;
-      renderResults(data);
-      // Scroll to results
-      document.getElementById("results").scrollIntoView({ behavior: "smooth" });
+  function _doRequest() {
+    fetch("/api/match", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        jd_text: jdText,
+        resume_text: resumeText,
+        mode: currentMode,
+      }),
     })
-    .catch((err) => {
-      clearInterval(phaseInterval);
-      loading.style.display = "none";
-      document.getElementById("match-btn").disabled = false;
-      showError("网络波动，请稍后重试：" + err.message);
-    });
+      .then((r) => r.json())
+      .then((data) => {
+        if (data.queued) {
+          loadingText.textContent = data.message;
+          setTimeout(_doRequest, 3000);
+          return;
+        }
+
+        clearInterval(phaseInterval);
+        loading.style.display = "none";
+        document.getElementById("match-btn").disabled = false;
+
+        if (data.error) {
+          if (data.error.includes("API Key")) {
+            showError("请先配置 DeepSeek API Key");
+            showApiKeyModal();
+          } else {
+            showError(data.error);
+          }
+          return;
+        }
+
+        lastMatchResult = data;
+        renderResults(data);
+        document.getElementById("results").scrollIntoView({ behavior: "smooth" });
+      })
+      .catch((err) => {
+        // Network error on queue poll — keep waiting
+        loadingText.textContent = "网络波动，正在重试连接...";
+        setTimeout(_doRequest, 5000);
+      });
+  }
+
+  _doRequest();
 }
 
 function renderResults(data) {

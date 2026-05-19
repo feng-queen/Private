@@ -54,6 +54,7 @@ def init_db():
             match_data TEXT NOT NULL
         );
     """)
+    conn.execute("INSERT OR REPLACE INTO config (key, value) VALUES ('active_matches', '0')")
     conn.commit()
     conn.close()
 
@@ -88,6 +89,50 @@ def check_sensitive(text):
         if re.search(pattern, text, re.IGNORECASE):
             return True
     return False
+
+
+MAX_CONCURRENT = 2
+
+
+def _acquire_slot():
+    conn = get_db()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute("SELECT value FROM config WHERE key = 'active_matches'").fetchone()
+        active = int(row["value"]) if row else 0
+        if active >= MAX_CONCURRENT:
+            conn.execute("ROLLBACK")
+            return False
+        conn.execute("UPDATE config SET value = ? WHERE key = 'active_matches'", (str(active + 1),))
+        conn.execute("COMMIT")
+        return True
+    except Exception:
+        try:
+            conn.execute("ROLLBACK")
+        except Exception:
+            pass
+        return False
+    finally:
+        conn.close()
+
+
+def _release_slot():
+    conn = get_db()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute("SELECT value FROM config WHERE key = 'active_matches'").fetchone()
+        if row:
+            active = int(row["value"])
+            if active > 0:
+                conn.execute("UPDATE config SET value = ? WHERE key = 'active_matches'", (str(active - 1),))
+        conn.execute("COMMIT")
+    except Exception:
+        try:
+            conn.execute("ROLLBACK")
+        except Exception:
+            pass
+    finally:
+        conn.close()
 
 
 def call_deepseek(system_prompt, user_prompt, max_tokens=2048, temperature=0.3, seed=None):
@@ -167,66 +212,74 @@ def do_match():
         if check_sensitive(jd_text) or check_sensitive(resume_text):
             return jsonify({"error": "内容包含违规信息，请重新输入"}), 400
 
-        # --- Check cache ---
-        cache_key = hashlib.md5((jd_text + "|||" + resume_text + "|||" + mode).encode("utf-8")).hexdigest()
-        cached = _match_cache.get(cache_key)
-        if cached:
-            return jsonify(cached)
+        # --- Queue check ---
+        if not _acquire_slot():
+            return jsonify({"queued": True, "message": "当前排队中，请稍候，正在依次处理请求～"})
 
-        # --- Single unified API call ---
-        raw = call_deepseek(
-            "你是一位资深招聘评估专家。严格按JSON格式输出，不要输出任何其他内容。",
-            _build_unified_prompt(jd_text, resume_text, mode),
-            max_tokens=4096,
-            temperature=0,
-            seed=42,
-        )
-        result = _safe_json_parse(raw)
-        if not result:
-            return jsonify({"error": "AI返回格式异常，请稍后重试"}), 500
-
-        jd_obj = result.get("jd_parsed")
-        resume_obj = result.get("resume_parsed")
-        match_obj = result.get("match_result")
-
-        if not jd_obj or not jd_obj.get("job_title"):
-            return jsonify({"error": "JD解析失败，请检查内容后重试"}), 400
-        if not resume_obj:
-            return jsonify({"error": "简历解析失败，请检查内容后重试"}), 400
-        if not match_obj or "matching_matrix" not in match_obj:
-            return jsonify({"error": "匹配计算失败，请稍后重试"}), 400
-
-        # Validate total_score
-        mm = match_obj.get("matching_matrix", {})
-        scores = [
-            mm.get("skill_match", 0),
-            mm.get("experience_match", 0),
-            mm.get("education_match", 0),
-            mm.get("project_match", 0),
-        ]
-        total_score = round(sum(scores) / 4, 1)
-        mm["total_score"] = total_score
-
-        # --- Save history ---
-        job_title = jd_obj.get("job_title", "未知岗位")
         try:
-            conn = get_db()
-            conn.execute(
-                "INSERT INTO match_history (mode, job_title, total_score, match_data) VALUES (?, ?, ?, ?)",
-                (mode, job_title, total_score, json.dumps(match_obj, ensure_ascii=False)),
-            )
-            conn.commit()
-            conn.close()
-        except Exception:
-            pass
+            # --- Check cache ---
+            cache_key = hashlib.md5((jd_text + "|||" + resume_text + "|||" + mode).encode("utf-8")).hexdigest()
+            cached = _match_cache.get(cache_key)
+            if cached:
+                return jsonify(cached)
 
-        result = {
-            "jd_parsed": jd_obj,
-            "resume_parsed": resume_obj,
-            "match_result": match_obj,
-        }
-        _match_cache[cache_key] = result
-        return jsonify(result)
+            # --- Single unified API call ---
+            raw = call_deepseek(
+                "你是一位资深招聘评估专家。严格按JSON格式输出，不要输出任何其他内容。",
+                _build_unified_prompt(jd_text, resume_text, mode),
+                max_tokens=4096,
+                temperature=0,
+                seed=42,
+            )
+            result = _safe_json_parse(raw)
+            if not result:
+                return jsonify({"error": "AI返回格式异常，请稍后重试"}), 500
+
+            jd_obj = result.get("jd_parsed")
+            resume_obj = result.get("resume_parsed")
+            match_obj = result.get("match_result")
+
+            if not jd_obj or not jd_obj.get("job_title"):
+                return jsonify({"error": "JD解析失败，请检查内容后重试"}), 400
+            if not resume_obj:
+                return jsonify({"error": "简历解析失败，请检查内容后重试"}), 400
+            if not match_obj or "matching_matrix" not in match_obj:
+                return jsonify({"error": "匹配计算失败，请稍后重试"}), 400
+
+            # Validate total_score
+            mm = match_obj.get("matching_matrix", {})
+            scores = [
+                mm.get("skill_match", 0),
+                mm.get("experience_match", 0),
+                mm.get("education_match", 0),
+                mm.get("project_match", 0),
+            ]
+            total_score = round(sum(scores) / 4, 1)
+            mm["total_score"] = total_score
+
+            # --- Save history ---
+            job_title = jd_obj.get("job_title", "未知岗位")
+            try:
+                conn = get_db()
+                conn.execute(
+                    "INSERT INTO match_history (mode, job_title, total_score, match_data) VALUES (?, ?, ?, ?)",
+                    (mode, job_title, total_score, json.dumps(match_obj, ensure_ascii=False)),
+                )
+                conn.commit()
+                conn.close()
+            except Exception:
+                pass
+
+            result = {
+                "jd_parsed": jd_obj,
+                "resume_parsed": resume_obj,
+                "match_result": match_obj,
+            }
+            _match_cache[cache_key] = result
+            return jsonify(result)
+
+        finally:
+            _release_slot()
 
     except ValueError as e:
         msg = str(e)
