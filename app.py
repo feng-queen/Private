@@ -3,6 +3,7 @@ import json
 import os
 import re
 import sqlite3
+import time
 from datetime import datetime
 
 from flask import Flask, render_template, request, jsonify
@@ -17,7 +18,7 @@ DB_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data")
 DB_PATH = os.path.join(DB_DIR, "job_matcher.db")
 
 DEEPSEEK_BASE_URL = "https://api.deepseek.com"
-DEEPSEEK_MODEL = "deepseek-v4-pro"
+DEEPSEEK_MODEL = "deepseek-chat"
 
 # In-memory match result cache: hash → (jd_obj, resume_obj, match_obj)
 _match_cache = {}
@@ -32,13 +33,45 @@ SENSITIVE_PATTERNS = [
 
 def get_db():
     os.makedirs(DB_DIR, exist_ok=True)
-    conn = sqlite3.connect(DB_PATH)
+    conn = sqlite3.connect(DB_PATH, timeout=30)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA busy_timeout=30000")
     return conn
 
 
 def init_db():
+    # Retry up to 10 times to handle concurrent worker startup
+    for attempt in range(10):
+        try:
+            conn = get_db()
+            conn.executescript("""
+                CREATE TABLE IF NOT EXISTS config (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS match_history (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    mode TEXT NOT NULL,
+                    job_title TEXT NOT NULL,
+                    total_score REAL NOT NULL,
+                    match_data TEXT NOT NULL
+                );
+            """)
+            # Add jd_data / resume_data columns for existing databases
+            for col in ("jd_data", "resume_data"):
+                try:
+                    conn.execute(f"ALTER TABLE match_history ADD COLUMN {col} TEXT")
+                except sqlite3.OperationalError:
+                    pass  # column already exists
+            conn.execute("INSERT OR REPLACE INTO config (key, value) VALUES ('active_matches', '0')")
+            conn.commit()
+            conn.close()
+            return
+        except sqlite3.OperationalError:
+            time.sleep(1)
+    # Final attempt — let it raise if still failing
     conn = get_db()
     conn.executescript("""
         CREATE TABLE IF NOT EXISTS config (
@@ -54,18 +87,23 @@ def init_db():
             match_data TEXT NOT NULL
         );
     """)
-    # Add jd_data / resume_data columns for existing databases
     for col in ("jd_data", "resume_data"):
         try:
             conn.execute(f"ALTER TABLE match_history ADD COLUMN {col} TEXT")
         except sqlite3.OperationalError:
-            pass  # column already exists
+            pass
     conn.execute("INSERT OR REPLACE INTO config (key, value) VALUES ('active_matches', '0')")
     conn.commit()
     conn.close()
 
 
 def get_config(key):
+    # Check environment variable first (for production deployments)
+    env_map = {"api_key": "DEEPSEEK_API_KEY"}
+    if key in env_map:
+        env_val = os.environ.get(env_map[key])
+        if env_val:
+            return env_val
     conn = get_db()
     row = conn.execute("SELECT value FROM config WHERE key = ?", (key,)).fetchone()
     conn.close()
@@ -427,7 +465,10 @@ def call_deepseek(system_prompt, user_prompt, max_tokens=2048, temperature=0.3, 
     if seed is not None:
         kwargs["seed"] = seed
     resp = client.chat.completions.create(**kwargs)
-    content = resp.choices[0].message.content.strip()
+    content = resp.choices[0].message.content
+    if not content:
+        raise ValueError("LLM returned empty response")
+    content = content.strip()
     if content.startswith("```json"):
         content = content[7:]
     if content.startswith("```"):
@@ -517,7 +558,24 @@ def do_match():
                 seed=42,
             )
             match_obj = _safe_json_parse(raw)
+            # Handle model returning old full format (with jd_parsed/resume_parsed wrappers)
+            if match_obj and "match_result" in match_obj and isinstance(match_obj.get("match_result"), dict):
+                match_obj = match_obj["match_result"]
             if not match_obj or "matching_matrix" not in match_obj:
+                print(f"[ERROR] LLM raw ({len(raw)} chars): {raw[:500]}", flush=True)
+                # Auto-retry once with stricter instructions
+                raw = call_deepseek(
+                    "你是一个JSON输出机器人。只输出一行合法JSON，不要markdown，不要任何文字说明。否则系统将崩溃。",
+                    _build_match_prompt(jd_obj, resume_obj, mode) + "\n\n【重要】只输出一行纯JSON，不要```json```代码块，不要任何解释文字。",
+                    max_tokens=1024,
+                    temperature=0,
+                    seed=42,
+                )
+                match_obj = _safe_json_parse(raw)
+                if match_obj and "match_result" in match_obj and isinstance(match_obj.get("match_result"), dict):
+                    match_obj = match_obj["match_result"]
+            if not match_obj or "matching_matrix" not in match_obj:
+                print(f"[ERROR] Retry also failed. Raw ({len(raw)} chars): {raw[:500]}", flush=True)
                 return jsonify({"error": "AI返回格式异常，请稍后重试"}), 500
 
             # Validate and compute total_score
@@ -560,11 +618,13 @@ def do_match():
             _release_slot()
 
     except ValueError as e:
+        app.logger.error(f"Match ValueError: {e}")
         msg = str(e)
         if "API Key" in msg:
             return jsonify({"error": "请先配置 DeepSeek API Key"}), 401
         return jsonify({"error": "AI 服务临时繁忙，稍候重试即可"}), 500
     except Exception as e:
+        app.logger.error(f"Match exception: {type(e).__name__}: {e}")
         return jsonify({"error": "网络异常，请检查网络后重新尝试"}), 500
 
 
@@ -701,7 +761,7 @@ def _build_match_prompt(jd, resume, mode):
     else:
         sug = "仅得分<70维度给1条建议，>=70填[无需优化]；全>=70则skills填[各维度匹配良好]"
 
-    return f"""根据以下结构化信息进行四维匹配打分，严格输出JSON。不要输出任何其他内容。
+    return f"""根据以下结构化信息进行四维匹配打分。只输出一行合法JSON，不要markdown代码块，不要任何解释文字。
 
 【岗位要求】
 职位：{jd.get('job_title', '')}
@@ -716,41 +776,86 @@ def _build_match_prompt(jd, resume, mode):
 学历：{resume.get('education', '')}
 项目：{json.dumps(resume.get('projects', []), ensure_ascii=False)}
 
-【四维打分】0-100整数
+【打分规则】0-100整数，按候选人能力与岗位要求的覆盖率评定：
 - skill_match：技能覆盖比例
 - experience_match：经验年限和行业对口
 - education_match：学历专业符合度
 - project_match：项目相关度
+90-100高度匹配 / 75-89良好 / 60-74基本 / 40-59一般 / <40低
 
-【评分尺度】90-100高度匹配/75-89良好/60-74基本/40-59一般/<40低
+【必须输出】highlights(2-3条亮点，无则填["匹配度一般"])，summary(>=85强烈推荐/75-84推荐/60-74可考虑/40-59一般/<40不推荐)，suggestions({sug})
 
-【输出】highlights(2-3条亮点)，summary(>=85高度匹配强烈推荐/75-84匹配良好推荐/60-74基本匹配可考虑/40-59匹配度一般/<40匹配度较低不推荐)，suggestions({sug})
-
-JSON格式：
-{{{{"matching_matrix":{{{{"skill_match":0,"experience_match":0,"education_match":0,"project_match":0}}}},"highlights":[],"summary":"","suggestions":{{{{"skills":"","experience":"","projects":""}}}}}}}}"""
+输出示例：
+{{"matching_matrix":{{"skill_match":85,"experience_match":80,"education_match":90,"project_match":75}},"highlights":["技能高度匹配","项目经验丰富"],"summary":"匹配良好，推荐","suggestions":{{"skills":"[无需优化]","experience":"可补充管理经验","projects":"[无需优化]"}}}}"""
 
 def _safe_json_parse(raw):
-    """Parse JSON from LLM output, handling common issues."""
-    raw = raw.strip()
-    # Remove markdown code fences if present
-    if raw.startswith("```"):
-        lines = raw.split("\n")
-        if lines[0].startswith("```"):
-            lines = lines[1:]
-        if lines and lines[-1].strip() == "```":
-            lines = lines[:-1]
-        raw = "\n".join(lines)
-    try:
-        return json.loads(raw)
-    except json.JSONDecodeError:
-        # Try to extract JSON object from text
-        m = re.search(r"\{[\s\S]*\}", raw)
-        if m:
-            try:
-                return json.loads(m.group())
-            except json.JSONDecodeError:
-                pass
+    """Robust JSON extraction from LLM output — handles all common quirks."""
+    if not raw or not raw.strip():
         return None
+    text = raw.strip()
+
+    # 1) Direct parse
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError:
+        pass
+
+    # 2) Strip code fences (```json / ```)
+    cleaned = text
+    cleaned = re.sub(r"```(?:json)?\s*\n?", "", cleaned)
+    cleaned = re.sub(r"\n?```", "", cleaned)
+    cleaned = cleaned.strip()
+    try:
+        return json.loads(cleaned)
+    except json.JSONDecodeError:
+        pass
+
+    # 3) Brace-balanced extraction (handles extra text before/after JSON)
+    start = cleaned.find("{")
+    if start == -1:
+        return None
+    depth = 0
+    in_str = False
+    esc = False
+    for i, ch in enumerate(cleaned[start:], start):
+        if esc:
+            esc = False
+            continue
+        if ch == "\\" and in_str:
+            esc = True
+            continue
+        if ch == '"':
+            in_str = not in_str
+            continue
+        if in_str:
+            continue
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                extracted = cleaned[start:i + 1]
+                # Try direct parse
+                try:
+                    return json.loads(extracted)
+                except json.JSONDecodeError:
+                    pass
+                # Fix trailing commas
+                fixed = re.sub(r",\s*}", "}", extracted)
+                fixed = re.sub(r",\s*]", "]", fixed)
+                try:
+                    return json.loads(fixed)
+                except json.JSONDecodeError:
+                    pass
+                # Fix double-braces (model mirrors {{ }} from prompt)
+                fixed = re.sub(r"\{\{", "{", fixed)
+                fixed = re.sub(r"\}\}", "}", fixed)
+                try:
+                    return json.loads(fixed)
+                except json.JSONDecodeError:
+                    pass
+                return None
+    return None
 
 
 # ==== MAIN ====

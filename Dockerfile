@@ -11,4 +11,4 @@ COPY . .
 RUN mkdir -p /app/data
 EXPOSE 8080
 
-CMD sh -c "gunicorn -w 2 -b 0.0.0.0:${PORT:-8080} --access-logfile - --error-logfile - app:app"
+CMD sh -c "gunicorn -w 2 -b 0.0.0.0:${PORT:-8080} --timeout 120 --access-logfile - --error-logfile - app:app"
