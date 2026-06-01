@@ -302,9 +302,9 @@ function startMatch() {
   document.getElementById("match-btn").disabled = true;
 
   const phases = [
-    "正在解析JD...",
-    "正在解析简历...",
-    "正在进行四维匹配分析...",
+    "正在解析岗位要求...",
+    "正在解析候选人简历...",
+    "正在进行AI四维匹配分析...",
     "正在生成匹配报告...",
   ];
   let phaseIdx = 0;

@@ -87,7 +87,7 @@ def get_client():
     api_key = get_config("api_key")
     if not api_key:
         return None
-    return OpenAI(api_key=api_key, base_url=DEEPSEEK_BASE_URL, timeout=90.0)
+    return OpenAI(api_key=api_key, base_url=DEEPSEEK_BASE_URL, timeout=60.0, max_retries=0)
 
 
 def _clean_text(text):
@@ -125,6 +125,249 @@ def check_sensitive(text):
 
 
 MAX_CONCURRENT = 2
+
+# ==== LOCAL PARSERS (Layer 1: fast, no API cost) ====
+
+SKILL_KEYWORDS = [
+    # 编程语言
+    "Python", "Java", "JavaScript", "TypeScript", "C++", "C#", "Go", "Rust", "Ruby",
+    "PHP", "Swift", "Kotlin", "Scala", "R", "MATLAB", "Dart", "Perl", "Lua",
+    "Shell", "Bash", "PowerShell", "SQL", "PL/SQL",
+    # Web
+    "HTML", "CSS", "React", "Vue", "Angular", "Node.js", "Express", "Django",
+    "Flask", "Spring", "Spring Boot", "Spring Cloud", "MyBatis", "Hibernate",
+    "jQuery", "Bootstrap", "Webpack", "Vite", "Next.js", "Nuxt", "GraphQL",
+    "REST API", "WebSocket", "Nginx", "Apache", "Tomcat",
+    # 移动端
+    "iOS", "Android", "Flutter", "React Native", "uniapp", "SwiftUI",
+    # 数据库
+    "MySQL", "PostgreSQL", "MongoDB", "Redis", "Elasticsearch", "Oracle",
+    "SQLite", "SQL Server", "ClickHouse", "HBase", "Hive", "Cassandra",
+    "Neo4j", "DynamoDB", "TiDB",
+    # 云原生 & DevOps
+    "AWS", "Azure", "GCP", "Docker", "Kubernetes", "Jenkins", "CI/CD",
+    "Git", "GitLab", "GitHub", "Terraform", "Ansible", "Prometheus",
+    "Grafana", "ELK", "Kafka", "RabbitMQ", "RocketMQ", "Zookeeper",
+    "Linux", "Unix", "CentOS", "Ubuntu",
+    # AI / 机器学习
+    "机器学习", "深度学习", "自然语言处理", "计算机视觉", "TensorFlow", "PyTorch",
+    "Scikit-learn", "Pandas", "NumPy", "LLM", "大模型", "NLP", "CV", "OCR",
+    "Transformers", "LangChain", "向量数据库", "RAG", "AIGC",
+    # 大数据
+    "Hadoop", "Spark", "Flink", "Hive", "数据仓库", "数据湖", "ETL",
+    "数据分析", "数据挖掘", "数据建模", "BI", "Tableau", "Power BI",
+    # 架构 & 系统设计
+    "微服务", "分布式", "高并发", "性能优化", "系统设计", "架构设计",
+    "领域驱动设计", "DDD", "设计模式", "重构",
+    # 项目管理 & 方法论
+    "项目管理", "敏捷开发", "Scrum", "Kanban", "需求分析", "团队管理",
+    # 设计
+    "Figma", "Sketch", "Photoshop", "Illustrator", "UI设计", "UX设计",
+    "交互设计", "视觉设计", "AE", "Premiere", "Blender",
+    # 运营 & 市场
+    "新媒体运营", "短视频", "内容运营", "用户增长", "品牌策划", "市场调研",
+    "SEO", "SEM", "社群运营", "私域", "直播",
+    # 办公 & 通用
+    "Excel", "PPT", "Word", "办公软件", "数据分析",
+    # 语言能力
+    "英语", "日语", "韩语", "法语", "德语", "西班牙语",
+    # 软技能
+    "沟通能力", "团队协作", "领导力", "执行力", "抗压能力", "学习能力",
+    "问题解决", "逻辑思维", "创新",
+]
+
+# Degree patterns for education extraction
+DEGREE_PATTERNS = [
+    r"博士", r"硕士", r"MBA", r"EMBA", r"研究生",
+    r"本科", r"学士", r"大专", r"专科", r"高中", r"中专",
+]
+
+
+def _extract_skills(text):
+    """Extract skills from text by keyword matching."""
+    found = []
+    text_lower = text.lower()
+    for skill in SKILL_KEYWORDS:
+        slow = skill.lower()
+        # Use word boundary check to avoid substring false matches (e.g. "R" in "React")
+        if len(skill) == 1:
+            # Single-char skills: must be standalone word
+            if re.search(rf"\b{re.escape(slow)}\b", text_lower):
+                found.append(skill)
+        else:
+            if slow in text_lower:
+                found.append(skill)
+    # Also match "熟悉/精通/掌握 XXX" patterns for Chinese context
+    skill_ctx = re.findall(
+        r"(?:熟悉|精通|掌握|熟练|了解|使用过|擅长|运用)(?:了|过)?([一-鿿\w+#.\-]{2,20}?)(?:[,，、。；;]|\s{2,}|$|\n)",
+        text,
+    )
+    for m in skill_ctx:
+        m = m.strip()
+        if len(m) >= 2 and m not in found:
+            found.append(m)
+    return list(dict.fromkeys(found))  # dedup keeping order
+
+
+def _extract_projects(text):
+    """Extract project entries from resume text."""
+    projects = []
+    # Pattern: project section headers
+    proj_section = re.split(r"(?:项目经验|项目经历|主要项目|参与项目|负责项目)", text)
+    if len(proj_section) > 1:
+        # Take content after the project section header
+        proj_text = "\n".join(proj_section[1:])
+        # Split into individual projects
+        proj_items = re.split(r"\n(?=[•\-·\d]+[\.\、\)])", proj_text)
+        for item in proj_items[:5]:
+            item = item.strip()
+            if len(item) > 10:
+                projects.append(item[:120])
+    # Fallback: look for lines with project-related patterns
+    if not projects:
+        for line in text.split("\n"):
+            line = line.strip()
+            if re.search(r"(?:项目|产品)[：:\s].{5,}", line):
+                projects.append(line[:120])
+    return projects[:3]
+
+
+def _parse_jd_local(text):
+    """Parse JD text locally — extract structured info with regex/heuristics."""
+    lines = [l.strip() for l in text.split("\n") if l.strip()]
+
+    # 1. Job title
+    job_title = "未知岗位"
+    title_pats = [
+        r"(?:岗位|职位|招聘)[：:\s]*(.{2,50})",
+        r"^(.{2,30}?(?:工程师|经理|专员|主管|总监|设计师|运营|开发|测试|产品|架构|前端|后端|全栈|数据|算法|运维|安全|销售|市场|财务|人事|行政|客服|实习|助理|顾问|代表|编辑|讲师|教师|研究员|科学家))",
+    ]
+    for line in lines[:6]:
+        for pat in title_pats:
+            m = re.search(pat, line)
+            if m:
+                t = m.group(1).strip()
+                if 2 <= len(t) <= 50 and not t.startswith(("【", "（")):
+                    job_title = t
+                    break
+        if job_title != "未知岗位":
+            break
+    # If not found, use first meaningful line
+    if job_title == "未知岗位" and lines:
+        first = lines[0]
+        if not re.search(r"[【\[\(（]", first) and len(first) <= 60:
+            job_title = first
+
+    # 2. Skills
+    skill_requirements = _extract_skills(text)
+    if not skill_requirements:
+        skill_requirements = ["详见JD"]
+
+    # 3. Experience requirements
+    experience_requirements = "详见JD"
+    exp_pats = [
+        r"(\d+[-\s]*年[^\n。，]{0,80}经验[^\n。，]*)",
+        r"(?:经验|年限|工作年限)[：:]\s*(.{2,100}?)(?:。|\n|$)",
+        r"(?:具有|拥有|具备)(\d+[-\s]*年[^\n。，]{0,30})",
+    ]
+    for pat in exp_pats:
+        m = re.search(pat, text)
+        if m:
+            experience_requirements = m.group(0).strip()[:120]
+            break
+
+    # 4. Education requirements
+    education_requirements = "详见JD"
+    edu_pats = [
+        r"(?:学历|教育|学位)[：:]\s*(.{2,100}?)(?:。|\n|$)",
+        r"(本科|硕士|博士|大专|研究生|MBA|EMBA)(?:及以上|及以上学历|学历|以上学历|以上|毕业)?",
+    ]
+    for pat in edu_pats:
+        m = re.search(pat, text)
+        if m:
+            education_requirements = m.group(0).strip()[:100]
+            break
+
+    # 5. Project requirements
+    project_requirements = "[不限]"
+    proj_pats = [
+        r"(?:项目|产品)(?:经验|要求)[：:]\s*(.{2,100}?)(?:。|\n|$)",
+        r"(?:负责|参与|主导)(?:过|了)(.{2,60}?)(?:项目|产品|系统|平台)",
+    ]
+    for pat in proj_pats:
+        m = re.search(pat, text)
+        if m:
+            project_requirements = m.group(0).strip()[:100]
+            break
+
+    return {
+        "job_title": job_title[:50],
+        "skill_requirements": skill_requirements[:8],
+        "experience_requirements": experience_requirements,
+        "education_requirements": education_requirements,
+        "project_requirements": project_requirements,
+    }
+
+
+def _parse_resume_local(text):
+    """Parse resume text locally — extract structured info with regex/heuristics."""
+
+    # 1. Skills
+    skills = _extract_skills(text)
+    if not skills:
+        skills = ["详见简历"]
+
+    # 2. Experience summary
+    experience = "详见简历"
+    exp_pats = [
+        r"(?:工作|职业|从业)(?:经验|经历|背景)[：:]\s*(.{2,150}?)(?:。|\n|$)",
+        r"(\d+[-\s]*年[^\n。，]{0,80}经验[^\n。，]*)",
+        r"(?:具有|拥有|具备)(\d+[-\s]*年[^\n。，]{0,50})",
+    ]
+    for pat in exp_pats:
+        m = re.search(pat, text)
+        if m:
+            experience = m.group(0).strip()[:150]
+            break
+    # If still not found, try to infer from date ranges
+    if experience == "详见简历":
+        date_ranges = re.findall(
+            r"(\d{4}[\./\-年]\d{1,2})\s*[-\–至]\s*(\d{4}[\./\-年]\d{1,2}|至今|现在)",
+            text,
+        )
+        if date_ranges:
+            experience = f"工作经历涵盖 {len(date_ranges)} 段，详见简历"
+
+    # 3. Education
+    education = "详见简历"
+    # School + major + degree
+    uni_pat = r"([^\s，。,\.\n]{2,20}(?:大学|学院|University|College|Institute)[^\s，。,\.\n]*)"
+    uni_m = re.search(uni_pat, text, re.IGNORECASE)
+    degree_m = re.search("|".join(DEGREE_PATTERNS), text)
+    major_pat = r"(?:专业|主修|方向)[：:]\s*(.{2,50}?)(?:。|\n|,|，|$)"
+    major_m = re.search(major_pat, text)
+
+    parts = []
+    if uni_m:
+        parts.append(uni_m.group(1))
+    if major_m:
+        parts.append(major_m.group(1).strip())
+    if degree_m:
+        parts.append(degree_m.group(0))
+    if parts:
+        education = " · ".join(parts)
+    elif degree_m:
+        education = degree_m.group(0)
+
+    # 4. Projects
+    projects = _extract_projects(text)
+
+    return {
+        "skills": skills[:8],
+        "experience": experience,
+        "education": education,
+        "projects": projects,
+    }
 
 
 def _acquire_slot():
@@ -261,30 +504,23 @@ def do_match():
             if cached:
                 return jsonify(cached)
 
-            # --- Single unified API call ---
+            # --- Layer 1: Local parsing (fast, no API cost) ---
+            jd_obj = _parse_jd_local(jd_text)
+            resume_obj = _parse_resume_local(resume_text)
+
+            # --- Layer 2: Cloud matching (compact prompt, structured data only) ---
             raw = call_deepseek(
                 "你是一位资深招聘评估专家。严格按JSON格式输出，不要输出任何其他内容。",
-                _build_unified_prompt(jd_text, resume_text, mode),
-                max_tokens=2048,
+                _build_match_prompt(jd_obj, resume_obj, mode),
+                max_tokens=1024,
                 temperature=0,
                 seed=42,
             )
-            result = _safe_json_parse(raw)
-            if not result:
+            match_obj = _safe_json_parse(raw)
+            if not match_obj or "matching_matrix" not in match_obj:
                 return jsonify({"error": "AI返回格式异常，请稍后重试"}), 500
 
-            jd_obj = result.get("jd_parsed")
-            resume_obj = result.get("resume_parsed")
-            match_obj = result.get("match_result")
-
-            if not jd_obj or not jd_obj.get("job_title"):
-                return jsonify({"error": "JD解析失败，请检查内容后重试"}), 400
-            if not resume_obj:
-                return jsonify({"error": "简历解析失败，请检查内容后重试"}), 400
-            if not match_obj or "matching_matrix" not in match_obj:
-                return jsonify({"error": "匹配计算失败，请稍后重试"}), 400
-
-            # Validate total_score
+            # Validate and compute total_score
             mm = match_obj.get("matching_matrix", {})
             scores = [
                 mm.get("skill_match", 0),
@@ -292,11 +528,11 @@ def do_match():
                 mm.get("education_match", 0),
                 mm.get("project_match", 0),
             ]
-            total_score = round(sum(scores) / 4, 1)
-            mm["total_score"] = total_score
+            match_obj["matching_matrix"]["total_score"] = round(sum(scores) / 4, 1)
 
             # --- Save history ---
             job_title = jd_obj.get("job_title", "未知岗位")
+            total_score = match_obj["matching_matrix"]["total_score"]
             try:
                 conn = get_db()
                 conn.execute(
@@ -457,34 +693,41 @@ def _parse_txt(raw_bytes):
 # ==== PROMPT BUILDERS ====
 
 
-def _build_unified_prompt(jd_text, resume_text, mode):
+def _build_match_prompt(jd, resume, mode):
+    """Build a compact matching-only prompt using pre-parsed structured data (Layer 2)."""
+    sug = ""
     if mode == "hr":
         sug = "HR模式不生成建议，suggestions所有字段填空字符串"
     else:
         sug = "仅得分<70维度给1条建议，>=70填[无需优化]；全>=70则skills填[各维度匹配良好]"
 
-    return f"""一次完成以下任务，严格输出JSON。
+    return f"""根据以下结构化信息进行四维匹配打分，严格输出JSON。不要输出任何其他内容。
 
-【解析JD】提取：job_title, skill_requirements(3-8项), experience_requirements(一句), education_requirements(一句), project_requirements(一句，无则[不限])
+【岗位要求】
+职位：{jd.get('job_title', '')}
+技能要求：{', '.join(jd.get('skill_requirements', []))}
+经验要求：{jd.get('experience_requirements', '')}
+学历要求：{jd.get('education_requirements', '')}
+项目要求：{jd.get('project_requirements', '')}
 
-【解析简历】提取：skills(3-8项), experience(一句), education(学校+专业+学历), projects(1-3项含项目名+描述，无则[])
+【候选人】
+技能：{', '.join(resume.get('skills', []))}
+经验：{resume.get('experience', '')}
+学历：{resume.get('education', '')}
+项目：{json.dumps(resume.get('projects', []), ensure_ascii=False)}
 
-【四维打分】0-100整数，按覆盖率：90-100高度/75-89良好/60-74基本/40-59一般/<40低
-- skill_match：技能覆盖JD要求比例
-- experience_match：经验年限和行业对口程度
-- education_match：学历专业符合程度
-- project_match：项目相关度和落地规模
+【四维打分】0-100整数
+- skill_match：技能覆盖比例
+- experience_match：经验年限和行业对口
+- education_match：学历专业符合度
+- project_match：项目相关度
 
-【输出】highlights(2-3条亮点，无则[匹配度一般])，summary(>=85高度匹配强烈推荐/75-84匹配良好推荐/60-74基本匹配可考虑/40-59匹配度一般/<40匹配度较低不推荐)，suggestions({sug})
+【评分尺度】90-100高度匹配/75-89良好/60-74基本/40-59一般/<40低
+
+【输出】highlights(2-3条亮点)，summary(>=85高度匹配强烈推荐/75-84匹配良好推荐/60-74基本匹配可考虑/40-59匹配度一般/<40匹配度较低不推荐)，suggestions({sug})
 
 JSON格式：
-{{{{"jd_parsed":{{{{"job_title":"","skill_requirements":[],"experience_requirements":"","education_requirements":"","project_requirements":""}}}},"resume_parsed":{{{{"skills":[],"experience":"","education":"","projects":[]}}}},"match_result":{{{{"matching_matrix":{{{{"skill_match":0,"experience_match":0,"education_match":0,"project_match":0}}}},"highlights":[],"summary":"","suggestions":{{{{"skills":"","experience":"","projects":""}}}}}}}}}}}}
-
-JD：
-{jd_text}
-
-简历：
-{resume_text}"""
+{{{{"matching_matrix":{{{{"skill_match":0,"experience_match":0,"education_match":0,"project_match":0}}}},"highlights":[],"summary":"","suggestions":{{{{"skills":"","experience":"","projects":""}}}}}}}}"""
 
 def _safe_json_parse(raw):
     """Parse JSON from LLM output, handling common issues."""
