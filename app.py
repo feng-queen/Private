@@ -54,6 +54,12 @@ def init_db():
             match_data TEXT NOT NULL
         );
     """)
+    # Add jd_data / resume_data columns for existing databases
+    for col in ("jd_data", "resume_data"):
+        try:
+            conn.execute(f"ALTER TABLE match_history ADD COLUMN {col} TEXT")
+        except sqlite3.OperationalError:
+            pass  # column already exists
     conn.execute("INSERT OR REPLACE INTO config (key, value) VALUES ('active_matches', '0')")
     conn.commit()
     conn.close()
@@ -294,8 +300,12 @@ def do_match():
             try:
                 conn = get_db()
                 conn.execute(
-                    "INSERT INTO match_history (mode, job_title, total_score, match_data) VALUES (?, ?, ?, ?)",
-                    (mode, job_title, total_score, json.dumps(match_obj, ensure_ascii=False)),
+                    "INSERT INTO match_history (mode, job_title, total_score, match_data, jd_data, resume_data) "
+                    "VALUES (?, ?, ?, ?, ?, ?)",
+                    (mode, job_title, total_score,
+                     json.dumps(match_obj, ensure_ascii=False),
+                     json.dumps(jd_obj, ensure_ascii=False),
+                     json.dumps(resume_obj, ensure_ascii=False)),
                 )
                 conn.commit()
                 conn.close()
@@ -341,6 +351,8 @@ def get_history_detail(hid):
         return jsonify({"error": "记录不存在"}), 404
     d = dict(row)
     d["match_data"] = json.loads(d["match_data"])
+    d["jd_data"] = json.loads(d["jd_data"]) if d.get("jd_data") else None
+    d["resume_data"] = json.loads(d["resume_data"]) if d.get("resume_data") else None
     return jsonify(d)
 
 

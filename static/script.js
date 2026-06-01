@@ -548,18 +548,31 @@ function loadHistory() {
 }
 
 function loadHistoryDetail(id) {
+  document.getElementById("error-msg").style.display = "none";
   fetch(`/api/history/${id}`)
     .then((r) => r.json())
     .then((data) => {
+      if (!data || !data.match_data) {
+        showError("历史记录数据异常，请重新匹配");
+        return;
+      }
       lastMatchResult = {
-        jd_parsed: {}, // Not stored in history
-        resume_parsed: {},
+        jd_parsed: data.jd_data || {},
+        resume_parsed: data.resume_data || {},
         match_result: data.match_data,
       };
-      renderResults(lastMatchResult);
-      document.getElementById("results").scrollIntoView({ behavior: "smooth" });
+      if (data.mode) currentMode = data.mode;
+      try {
+        renderResults(lastMatchResult);
+        document.getElementById("results").scrollIntoView({ behavior: "smooth" });
+      } catch (e) {
+        showError("历史记录渲染失败：" + e.message);
+      }
     })
-    .catch((err) => showError("加载历史记录失败"));
+    .catch((err) => {
+      showError("加载历史记录失败，请检查网络");
+      console.error("History load error:", err);
+    });
 }
 
 function clearHistory() {
