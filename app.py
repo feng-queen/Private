@@ -168,7 +168,7 @@ MAX_CONCURRENT = 2
 
 SKILL_KEYWORDS = [
     # 编程语言
-    "Python", "Java", "JavaScript", "TypeScript", "C++", "C#", "Go", "Rust", "Ruby",
+    "Python", "Java", "JavaScript", "TypeScript", "C", "C++", "C#", "Go", "Rust", "Ruby",
     "PHP", "Swift", "Kotlin", "Scala", "R", "MATLAB", "Dart", "Perl", "Lua",
     "Shell", "Bash", "PowerShell", "SQL", "PL/SQL",
     # Web
@@ -304,9 +304,9 @@ def _parse_jd_local(text):
     # 3. Experience requirements
     experience_requirements = "详见JD"
     exp_pats = [
-        r"(\d+[-\s]*年[^\n。，]{0,80}经验[^\n。，]*)",
+        r"(\d+[-\s]*\d*[-\s]*年[^\n。，]{0,80}经验[^\n。，]*)",
         r"(?:经验|年限|工作年限)[：:]\s*(.{2,100}?)(?:。|\n|$)",
-        r"(?:具有|拥有|具备)(\d+[-\s]*年[^\n。，]{0,30})",
+        r"(?:具有|拥有|具备)(\d+[-\s]*\d*[-\s]*年[^\n。，]{0,30})",
     ]
     for pat in exp_pats:
         m = re.search(pat, text)
@@ -810,51 +810,53 @@ def _safe_json_parse(raw):
     except json.JSONDecodeError:
         pass
 
-    # 3) Brace-balanced extraction (handles extra text before/after JSON)
-    start = cleaned.find("{")
-    if start == -1:
-        return None
-    depth = 0
-    in_str = False
-    esc = False
-    for i, ch in enumerate(cleaned[start:], start):
-        if esc:
-            esc = False
+    # 3) Bracket-balanced extraction (handles extra text, {} and [] objects)
+    openers = [("{", "}"), ("[", "]")]
+    for open_ch, close_ch in openers:
+        start = cleaned.find(open_ch)
+        if start == -1:
             continue
-        if ch == "\\" and in_str:
-            esc = True
-            continue
-        if ch == '"':
-            in_str = not in_str
-            continue
-        if in_str:
-            continue
-        if ch == "{":
-            depth += 1
-        elif ch == "}":
-            depth -= 1
-            if depth == 0:
-                extracted = cleaned[start:i + 1]
-                # Try direct parse
-                try:
-                    return json.loads(extracted)
-                except json.JSONDecodeError:
-                    pass
-                # Fix trailing commas
-                fixed = re.sub(r",\s*}", "}", extracted)
-                fixed = re.sub(r",\s*]", "]", fixed)
-                try:
-                    return json.loads(fixed)
-                except json.JSONDecodeError:
-                    pass
-                # Fix double-braces (model mirrors {{ }} from prompt)
-                fixed = re.sub(r"\{\{", "{", fixed)
-                fixed = re.sub(r"\}\}", "}", fixed)
-                try:
-                    return json.loads(fixed)
-                except json.JSONDecodeError:
-                    pass
-                return None
+        depth = 0
+        in_str = False
+        esc = False
+        for i, ch in enumerate(cleaned[start:], start):
+            if esc:
+                esc = False
+                continue
+            if ch == "\\" and in_str:
+                esc = True
+                continue
+            if ch == '"':
+                in_str = not in_str
+                continue
+            if in_str:
+                continue
+            if ch in "{[":
+                depth += 1
+            elif ch in "}]":
+                depth -= 1
+                if depth == 0:
+                    extracted = cleaned[start:i + 1]
+                    # Try direct parse
+                    try:
+                        return json.loads(extracted)
+                    except json.JSONDecodeError:
+                        pass
+                    # Fix trailing commas
+                    fixed = re.sub(r",\s*}", "}", extracted)
+                    fixed = re.sub(r",\s*]", "]", fixed)
+                    try:
+                        return json.loads(fixed)
+                    except json.JSONDecodeError:
+                        pass
+                    # Fix double-braces (model mirrors {{ }} from prompt)
+                    fixed = re.sub(r"\{\{", "{", fixed)
+                    fixed = re.sub(r"\}\}", "}", fixed)
+                    try:
+                        return json.loads(fixed)
+                    except json.JSONDecodeError:
+                        pass
+                    return None
     return None
 
 
